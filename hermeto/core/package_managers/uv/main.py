@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sys
+from collections import deque
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -18,6 +19,7 @@ else:
 from pathlib import Path
 from urllib.parse import urlparse
 
+from packaging.requirements import InvalidRequirement, Requirement
 from packageurl import PackageURL
 
 from hermeto.core.checksum import ChecksumInfo, must_match_any_checksum
@@ -139,17 +141,16 @@ def _validate_lockfile_freshness(pyproject_path: Path, lockfile: UvLockfile) -> 
     declared_deps: set[str] = set()
 
     # [project.dependencies]
-    for dep in pyproject.get("project", {}).get("dependencies", []):
-        # Extract package name from PEP 508 string (e.g., "requests>=2.32" -> "requests")
-        name = re.split(r"[>=<!\[;@ ]", dep)[0].strip().lower()
+    for dep_str in pyproject.get("project", {}).get("dependencies", []):
+        name = _extract_dep_name(dep_str)
         if name:
             declared_deps.add(name)
 
     # [dependency-groups] (PEP 735)
     for group, deps in pyproject.get("dependency-groups", {}).items():
-        for dep in deps:
-            if isinstance(dep, str):
-                name = re.split(r"[>=<!\[;@ ]", dep)[0].strip().lower()
+        for dep_str in deps:
+            if isinstance(dep_str, str):
+                name = _extract_dep_name(dep_str)
                 if name:
                     declared_deps.add(name)
 
@@ -239,11 +240,11 @@ def _get_dev_only_packages(lockfile: UvLockfile) -> set[str]:
         for dep in group_deps:
             dev_direct.add(dep.name.lower())
 
-    # Walk transitive prod deps (BFS)
+    # Walk transitive prod deps (BFS using deque for O(1) popleft)
     prod_reachable: set[str] = set()
-    queue = list(prod_direct)
+    queue: deque[str] = deque(prod_direct)
     while queue:
-        name = queue.pop(0)
+        name = queue.popleft()
         if name in prod_reachable:
             continue
         prod_reachable.add(name)
@@ -253,11 +254,11 @@ def _get_dev_only_packages(lockfile: UvLockfile) -> set[str]:
                 if dep.name.lower() not in prod_reachable:
                     queue.append(dep.name.lower())
 
-    # Walk transitive dev deps (BFS)
+    # Walk transitive dev deps (BFS using deque for O(1) popleft)
     dev_reachable: set[str] = set()
-    queue = list(dev_direct)
+    queue = deque(dev_direct)
     while queue:
-        name = queue.pop(0)
+        name = queue.popleft()
         if name in dev_reachable:
             continue
         dev_reachable.add(name)
@@ -450,6 +451,23 @@ def _process_url_package(pkg: UvPackage, deps_dir: RootedPath) -> Component:
 # --- Utility functions ---
 
 
+def _extract_dep_name(dep_str: str) -> str | None:
+    """Extract the normalized package name from a PEP 508 dependency string.
+
+    Uses packaging.requirements.Requirement for robust parsing instead of fragile regex.
+
+    :param dep_str: a PEP 508 string like "requests>=2.32" or "flask[async]>=3.0; python_version>='3.9'"
+    :return: lowercased package name, or None if unparseable
+    """
+    try:
+        # Normalize per PEP 503: lowercase, replace [-_.]+  with single dash
+        name = Requirement(dep_str).name.lower()
+        return re.sub(r"[-_.]+", "-", name)
+    except InvalidRequirement:
+        log.warning("Could not parse dependency string: %s", dep_str)
+        return None
+
+
 def _parse_hash(hash_str: str) -> ChecksumInfo:
     """Parse a uv.lock hash string (e.g., 'sha256:abc123') into ChecksumInfo."""
     return ChecksumInfo.from_hash(hash_str)
@@ -466,20 +484,17 @@ def _parse_git_source_url(git_url: str) -> tuple[str, str]:
 
     Format: https://github.com/org/repo.git?tag=X#commitsha
 
+    Uses urllib.parse for robust URL decomposition instead of manual string splitting.
+
     :param git_url: the raw git URL from uv.lock
     :return: (repo_url, commit_ref)
     """
-    # Split on # to get commit hash fragment
-    if "#" in git_url:
-        base_url, commit_ref = git_url.rsplit("#", 1)
-    else:
-        base_url = git_url
-        commit_ref = "HEAD"
+    parsed = urlparse(git_url)
 
-    # Remove query params (?tag=X, ?rev=X, ?branch=X)
-    if "?" in base_url:
-        repo_url = base_url.split("?")[0]
-    else:
-        repo_url = base_url
+    # The fragment (#...) holds the pinned commit hash
+    commit_ref = parsed.fragment or "HEAD"
+
+    # Reconstruct the base repo URL without query params or fragment
+    repo_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
     return repo_url, commit_ref

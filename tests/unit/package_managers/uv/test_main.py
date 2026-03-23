@@ -15,6 +15,7 @@ from hermeto.core.package_managers.uv.lockfile import (
     UvPackage,
 )
 from hermeto.core.package_managers.uv.main import (
+    _extract_dep_name,
     _filter_packages,
     _get_dev_only_packages,
     _parse_git_source_url,
@@ -82,7 +83,6 @@ class TestFilterPackages:
         pytest_pkg = self._registry_pkg("pytest")
         lockfile = self._make_lockfile([project, requests, pytest_pkg])
 
-        # With include_dev=False, pytest should be excluded
         result = _filter_packages(lockfile, include_dev=False)
         names = [p.name for p in result]
         assert "requests" in names
@@ -146,10 +146,8 @@ class TestGetDevOnlyPackages:
 
         dev_only = _get_dev_only_packages(lockfile)
 
-        # pytest and pluggy are only reachable via dev path
         assert "pytest" in dev_only
         assert "pluggy" in dev_only
-        # requests and certifi are prod deps
         assert "requests" not in dev_only
         assert "certifi" not in dev_only
 
@@ -208,7 +206,6 @@ class TestValidateLockfileFreshness:
             ],
         )
 
-        # Should not raise
         _validate_lockfile_freshness(pyproject, lockfile)
 
     def test_stale_lockfile_raises(self, tmp_path):
@@ -237,8 +234,6 @@ class TestValidateLockfileFreshness:
         pyproject.write_text("[project]\n")
 
         lockfile = UvLockfile(version=1, requires_python=">=3.12", packages=[])
-
-        # Should not raise (no declared deps to check)
         _validate_lockfile_freshness(pyproject, lockfile)
 
     def test_bad_pyproject_skips_check(self, tmp_path):
@@ -246,8 +241,6 @@ class TestValidateLockfileFreshness:
         pyproject.write_text("this is not valid toml {{{")
 
         lockfile = UvLockfile(version=1, requires_python=">=3.12", packages=[])
-
-        # Should not raise (gracefully skips)
         _validate_lockfile_freshness(pyproject, lockfile)
 
     def test_dependency_groups_checked(self, tmp_path):
@@ -268,35 +261,69 @@ class TestValidateLockfileFreshness:
             ],
         )
 
-        # Should not raise
         _validate_lockfile_freshness(pyproject, lockfile)
+
+
+class TestExtractDepName:
+    """Tests for _extract_dep_name using packaging.requirements.Requirement."""
+
+    @pytest.mark.parametrize(
+        "dep_str, expected_name",
+        [
+            ("requests>=2.32", "requests"),
+            ("flask[async]>=3.0; python_version>='3.9'", "flask"),
+            ("my-package==1.0.0", "my-package"),
+            ("Django>=4.0,<5.0", "django"),
+            ("some_pkg", "some-pkg"),
+        ],
+        ids=["version-spec", "extras-and-marker", "pinned", "range", "bare-name"],
+    )
+    def test_extracts_name(self, dep_str, expected_name):
+        assert _extract_dep_name(dep_str) == expected_name
+
+    def test_invalid_dep_returns_none(self):
+        assert _extract_dep_name("!!!not-valid!!!") is None
 
 
 class TestUtilityFunctions:
     """Tests for utility/helper functions."""
 
-    def test_url_to_filename(self):
-        assert _url_to_filename("https://files.python.org/packages/foo-1.0.tar.gz") == "foo-1.0.tar.gz"
-        assert _url_to_filename("https://example.com/pkg.whl?query=1") == "pkg.whl"
+    @pytest.mark.parametrize(
+        "url, expected",
+        [
+            ("https://files.python.org/packages/foo-1.0.tar.gz", "foo-1.0.tar.gz"),
+            ("https://example.com/pkg.whl?query=1", "pkg.whl"),
+        ],
+        ids=["simple-url", "url-with-query"],
+    )
+    def test_url_to_filename(self, url, expected):
+        assert _url_to_filename(url) == expected
 
-    def test_parse_git_source_url_with_tag_and_commit(self):
-        repo_url, commit = _parse_git_source_url(
-            "https://github.com/org/repo.git?tag=v1.0.0#abc123def"
-        )
-        assert repo_url == "https://github.com/org/repo.git"
-        assert commit == "abc123def"
-
-    def test_parse_git_source_url_with_rev(self):
-        repo_url, commit = _parse_git_source_url(
-            "https://github.com/org/repo.git?rev=main#deadbeef"
-        )
-        assert repo_url == "https://github.com/org/repo.git"
-        assert commit == "deadbeef"
-
-    def test_parse_git_source_url_bare(self):
-        repo_url, commit = _parse_git_source_url("https://github.com/org/repo.git")
-        assert repo_url == "https://github.com/org/repo.git"
-        assert commit == "HEAD"
+    @pytest.mark.parametrize(
+        "git_url, expected_repo, expected_commit",
+        [
+            (
+                "https://github.com/org/repo.git?tag=v1.0.0#abc123def",
+                "https://github.com/org/repo.git",
+                "abc123def",
+            ),
+            (
+                "https://github.com/org/repo.git?rev=main#deadbeef",
+                "https://github.com/org/repo.git",
+                "deadbeef",
+            ),
+            (
+                "https://github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+                "HEAD",
+            ),
+        ],
+        ids=["tag-with-commit", "rev-with-commit", "bare-url"],
+    )
+    def test_parse_git_source_url(self, git_url, expected_repo, expected_commit):
+        repo_url, commit = _parse_git_source_url(git_url)
+        assert repo_url == expected_repo
+        assert commit == expected_commit
 
     def test_parse_hash(self):
         checksum = _parse_hash("sha256:abcdef1234567890")

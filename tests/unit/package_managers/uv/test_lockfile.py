@@ -94,26 +94,25 @@ class TestParseUvLockfile:
 class TestPackageSource:
     """Tests for PackageSource.from_dict."""
 
-    def test_registry_source(self):
+    @pytest.mark.parametrize(
+        "source_data, expected_type",
+        [
+            ({"registry": "https://pypi.org/simple"}, SourceType.REGISTRY),
+            ({"git": "https://github.com/org/repo.git?tag=v1#abc"}, SourceType.GIT),
+            ({"url": "https://example.com/pkg.whl"}, SourceType.URL),
+            ({"directory": "../local-pkg"}, SourceType.DIRECTORY),
+            ({"editable": "."}, SourceType.EDITABLE),
+            ({"virtual": "."}, SourceType.VIRTUAL),
+        ],
+        ids=["registry", "git", "url", "directory", "editable", "virtual"],
+    )
+    def test_source_type_detection(self, source_data, expected_type):
+        source = PackageSource.from_dict(source_data)
+        assert source.source_type == expected_type
+
+    def test_registry_source_preserves_url(self):
         source = PackageSource.from_dict({"registry": "https://pypi.org/simple"})
-        assert source.source_type == SourceType.REGISTRY
         assert source.url == "https://pypi.org/simple"
-
-    def test_git_source(self):
-        source = PackageSource.from_dict({"git": "https://github.com/org/repo.git?tag=v1#abc"})
-        assert source.source_type == SourceType.GIT
-
-    def test_directory_source(self):
-        source = PackageSource.from_dict({"directory": "../local-pkg"})
-        assert source.source_type == SourceType.DIRECTORY
-
-    def test_editable_source(self):
-        source = PackageSource.from_dict({"editable": "."})
-        assert source.source_type == SourceType.EDITABLE
-
-    def test_virtual_source(self):
-        source = PackageSource.from_dict({"virtual": "."})
-        assert source.source_type == SourceType.VIRTUAL
 
     def test_unknown_source_raises(self):
         with pytest.raises(InvalidLockfileFormat, match="Unknown source type"):
@@ -123,30 +122,25 @@ class TestPackageSource:
 class TestUvPackageProperties:
     """Tests for UvPackage property helpers."""
 
-    def _make_pkg(self, source_type: SourceType) -> UvPackage:
-        return UvPackage(
+    @pytest.mark.parametrize(
+        "source_type, prop_name, expected",
+        [
+            (SourceType.REGISTRY, "is_registry", True),
+            (SourceType.GIT, "is_git", True),
+            (SourceType.URL, "is_url", True),
+            (SourceType.DIRECTORY, "is_path", True),
+            (SourceType.EDITABLE, "is_editable", True),
+            (SourceType.VIRTUAL, "is_editable", True),
+        ],
+        ids=["registry", "git", "url", "directory", "editable", "virtual"],
+    )
+    def test_source_property(self, source_type, prop_name, expected):
+        pkg = UvPackage(
             name="test",
             version="1.0.0",
             source=PackageSource(source_type=source_type),
         )
-
-    def test_is_registry(self):
-        assert self._make_pkg(SourceType.REGISTRY).is_registry
-
-    def test_is_git(self):
-        assert self._make_pkg(SourceType.GIT).is_git
-
-    def test_is_url(self):
-        assert self._make_pkg(SourceType.URL).is_url
-
-    def test_is_path(self):
-        assert self._make_pkg(SourceType.DIRECTORY).is_path
-
-    def test_is_editable_for_editable(self):
-        assert self._make_pkg(SourceType.EDITABLE).is_editable
-
-    def test_is_editable_for_virtual(self):
-        assert self._make_pkg(SourceType.VIRTUAL).is_editable
+        assert getattr(pkg, prop_name) == expected
 
 
 class TestArtifact:
@@ -178,3 +172,7 @@ class TestDependency:
         dep = Dependency.from_dict({"name": "bar"})
         assert dep.name == "bar"
         assert dep.marker is None
+
+    def test_from_dict_missing_name_raises(self):
+        with pytest.raises(InvalidLockfileFormat, match="missing required 'name' field"):
+            Dependency.from_dict({"marker": "sys_platform == 'win32'"})
